@@ -136,6 +136,9 @@
       { "table": "notes", "foreign_key": "project_id" }
     ]
   },
+  "file_acls": {
+    "read": "rows"
+  },
   "file_columns": {
     "projects": { "list_columns": ["file_ids"] }
   },
