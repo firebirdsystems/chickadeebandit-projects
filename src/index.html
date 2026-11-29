@@ -1886,10 +1886,9 @@ async function deleteNote(noteId) {
  * upload: two members each adding a photo meant the second write dropped the
  * first id and the file went with it.
  *
- * The guard is `updated_at`, which is plaintext and so actually comparable —
- * `file_ids` is encrypted (it matches no plaintext suffix), and AES-GCM's
- * random IV means a `WHERE file_ids = ?` guard could never match. A row someone
- * else has touched since our read fails the guard, and we retry against theirs.
+ * The guard is `updated_at`, not `WHERE file_ids = ?`: a row last saved before
+ * `file_ids` became a plaintext column is still encrypted, with a random IV
+ * that no comparison can match. A row someone else has touched since our read fails the guard, and we retry against theirs.
  *
  * The same UPDATE writes `photo_thumbs`, the small copies the grid draws.
  * `thumbs` names the small copies of the photos being added.

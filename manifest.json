@@ -139,6 +139,7 @@
   "file_acls": {
     "read": "rows"
   },
+  "db_plaintext_columns": ["file_ids"],
   "file_columns": {
     "projects": { "list_columns": ["file_ids"] }
   },
