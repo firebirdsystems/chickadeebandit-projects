@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import { outcomeUnknown, storedDiffers, SAVED_AS_FIRST } from "../src/logic.js";
 
@@ -48,5 +49,38 @@ describe("storedDiffers with no row", () => {
 describe("SAVED_AS_FIRST", () => {
   it("is the guide's line", () => {
     expect(SAVED_AS_FIRST).toBe("Saved as first entered — check it and update what changed.");
+  });
+});
+
+// The page's own insertPinned, with the database it asks passed in.
+describe("saving a new project, line item, checklist item or note", () => {
+  const html = readFileSync(new URL("../src/index.html", import.meta.url), "utf8");
+  const source = /async function insertPinned\([\s\S]*?\n\}/.exec(html)[0];
+  const insertPinned = (db) => new Function("db", "outcomeUnknown", "storedDiffers", "SAVED_AS_FIRST", "console", `return ${source}`)(db, outcomeUnknown, storedDiffers, SAVED_AS_FIRST, { error() {} });
+  const insert = { sql: "INSERT", params: ["n1"] }, row = { id: "n1", body: "Hello", created_at: "now" };
+  const save = (fail, stored) => insertPinned(async (sql, params) => {
+    if (sql === "INSERT") { if (fail) throw fail; return { rows: [] }; }
+    expect([sql, params]).toEqual(["SELECT * FROM app_projects__notes WHERE id = ?", ["n1"]]);
+    if (stored instanceof Error) throw stored;
+    return { rows: stored ? [stored] : [] };
+  })("app_projects__notes", insert, row, { body: row.body });
+
+  it("keeps the row it sent when the save is answered", async () => {
+    expect(await save()).toEqual({ row, note: "" });
+  });
+  it("takes the row an earlier try stored, and says when the form was edited since", async () => {
+    const lost = err({ status: 400, code: "UNIQUE_CONSTRAINT" });
+    expect(await save(lost, { id: "n1", body: "Hello", created_at: "earlier" })).toEqual({ row: { ...row, created_at: "earlier" }, note: "" });
+    expect(await save(lost, { id: "n1", body: "First", created_at: "earlier" })).toMatchObject({ row: { body: "First" }, note: SAVED_AS_FIRST });
+  });
+  it("fails when nothing was stored, when the hub refused it, and when nobody can tell", async () => {
+    const down = err({ status: 503 }), refused = err({ status: 403 });
+    await expect(save(down, null)).rejects.toBe(down);
+    await expect(save(refused, { id: "n1" })).rejects.toBe(refused);
+    await expect(save(down, new Error("offline"))).rejects.toThrow("read-back failed");
+  });
+  it("sends one id per open form", () => {
+    expect(html.match(/id: pinnedId\(host\)/g)).toHaveLength(4);
+    expect(html).toContain("return host ? (host.dataset.rowId ||= uuid()) : uuid();");
   });
 });

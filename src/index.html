@@ -1226,6 +1226,40 @@ function readProjectForm() {
   return fields;
 }
 
+// "Retry after a lost response" (app-template guide): a create's id is minted
+// once per open form and sent on every try.
+function pinnedId(host) {
+  return host ? (host.dataset.rowId ||= uuid()) : uuid();
+}
+
+/**
+ * Insert a row under its form's pinned id. When the answer leaves the outcome
+ * unknown, the row is read back by that id: found means an earlier try landed
+ * and its success path never ran, so the caller runs it now, once, on the
+ * stored row (`note` says so when the form was edited since). Not found, or the
+ * read failed: throws, for the usual failure line, with the id still pinned.
+ */
+async function insertPinned(table, insert, row, fields) {
+  try {
+    await db(insert.sql, insert.params);
+    return { row, note: "" };
+  } catch (e) {
+    if (!outcomeUnknown(e)) throw e;
+    let stored = null;
+    try {
+      stored = (await db(`SELECT * FROM ${table} WHERE id = ?`, [row.id])).rows?.[0] ?? null;
+    } catch (readErr) {
+      // The id is ours: a failed read leaves the outcome unknown, so the
+      // generic line shows, never "already exists".
+      console.error(readErr);
+      throw new Error("read-back failed", { cause: e });
+    }
+    if (!stored) throw e;
+    console.error(e);
+    return { row: { ...row, ...stored }, note: storedDiffers(stored, fields) ? SAVED_AS_FIRST : "" };
+  }
+}
+
 async function saveProject(isEdit) {
   const fields = readProjectForm();
   if (!fields) return;
@@ -1249,17 +1283,18 @@ async function saveProject(isEdit) {
         logProjectActivity(project, `Finished the project "${project.name}"`);
       }
     } else {
-      const project = newProjectRow(fields, { id: uuid(), createdBy: ME?.id ?? "unknown", now });
-      const insert = insertProjectStatement(project);
-      await db(insert.sql, insert.params);
+      const host = modalEl;
+      const draft = newProjectRow(fields, { id: pinnedId(host), createdBy: ME?.id ?? "unknown", now });
+      const { row: project, note } = await insertPinned("app_projects__projects", insertProjectStatement(draft), draft, fields);
       projects = mergeSorted(projects, [project], compareProjectRows);
       childrenLoaded.add(project.id);
       // A project created here has no children, and that is an EXACT total —
       // not an unknown one. Without this its own tabs would read "Budget" with
       // no count until the next load.
       summaries.set(project.id, summaryFromRows([], [], new Map(), []));
-      closeModal();
+      if (modalEl === host) closeModal();
       openProject(project.id);
+      if (note) hubAlert(note);
       if (mayPublish(project)) {
         await publishEvent("project.created", project.id, {
           project_id: project.id, name: project.name,
@@ -1365,7 +1400,6 @@ async function saveBudgetItem(itemId) {
   // a try whose answer was lost may have stored it, and a second press must
   // find it rather than add (and count against the budget) a second one.
   const host = modalEl;
-  if (!existing && host && !host.dataset.rowId) host.dataset.rowId = uuid();
 
   try {
     if (existing) {
@@ -1376,36 +1410,11 @@ async function saveBudgetItem(itemId) {
     } else {
       const sortOrder = budgetOf(project.id).length;
       let item = {
-        id: host?.dataset.rowId ?? uuid(), project_id: project.id, ...fields, sort_order: sortOrder,
+        id: pinnedId(host), project_id: project.id, ...fields, sort_order: sortOrder,
         created_by: ME?.id ?? "unknown", created_at: now, updated_at: now,
       };
-      try {
-        const insert = insertBudgetItemStatement(item);
-        await db(insert.sql, insert.params);
-      } catch (e) {
-        // Unknown outcome: read back by the pinned id. Found means an earlier
-        // try landed and its success path never ran, so it runs now, once, on
-        // the stored row. Not found, or the read failed: the usual failure
-        // line, the id still pinned.
-        if (!outcomeUnknown(e)) throw e;
-        let stored = null;
-        try {
-          const { rows } = await db("SELECT * FROM app_projects__budget_items WHERE id = ?", [item.id]);
-          stored = rows?.[0] ?? null;
-        } catch (readErr) {
-          // The id is ours: a failed read leaves the outcome unknown, so the
-          // generic line shows, never "already exists".
-          console.error(readErr);
-          throw new Error("line item read-back failed", { cause: e });
-        }
-        if (!stored) throw e;
-        console.error(e);
-        if (storedDiffers(stored, fields)) {
-          note = SAVED_AS_FIRST;
-        }
-        item = { ...item, ...stored };
-        worth = { estimated_cents: item.estimated_cents, actual_cents: item.actual_cents };
-      }
+      ({ row: item, note } = await insertPinned("app_projects__budget_items", insertBudgetItemStatement(item), item, fields));
+      worth = { estimated_cents: item.estimated_cents, actual_cents: item.actual_cents };
       budget = mergeSorted(budget, [item], compareBudgetRows);
       updateSummary(project.id, { after: item });
     }
@@ -1517,7 +1526,10 @@ async function saveChecklistItem(itemId) {
   const previousAssignee = existing?.assignee_id ?? null;
   const btn = busy(itemId ? "Saving…" : "Adding…");
   const now = nowIso();
-  let savedId = itemId;
+  const host = modalEl;
+  // What is stored: the form's own values, or an earlier try's.
+  let saved = { id: itemId, title, due_date: dueDate, assignee_id: assigneeId };
+  let note = "";
 
   try {
     if (existing) {
@@ -1531,24 +1543,26 @@ async function saveChecklistItem(itemId) {
       checklist = [...checklist];
     } else {
       const item = {
-        id: uuid(), project_id: project.id, title, due_date: dueDate, assignee_id: assigneeId,
+        id: pinnedId(host), project_id: project.id, title, due_date: dueDate, assignee_id: assigneeId,
         is_milestone: isMilestone, sort_order: checklistOf(project.id).length,
         created_by: ME?.id ?? "unknown", created_at: now, updated_at: now,
       };
-      const insert = insertChecklistItemStatement(item);
-      await db(insert.sql, insert.params);
-      checklist = mergeById(checklist, [item]);
+      const landed = await insertPinned("app_projects__checklist_items", insertChecklistItemStatement(item), item,
+        { title, due_date: dueDate, assignee_id: assigneeId, is_milestone: isMilestone });
+      saved = landed.row;
+      note = landed.note;
+      checklist = mergeById(checklist, [saved]);
       updateSummary(project.id, { checklist: 1 });
-      savedId = item.id;
     }
-    closeModal();
+    if (modalEl === host) closeModal();
     render();
+    if (note) hubAlert(note);
     // Only a NEW assignment is announced. Republishing on every later edit
     // would hand the assignee a duplicate task each time the title changed.
-    if (assigneeId && assigneeId !== previousAssignee && mayPublish(project)) {
-      await publishEvent("project.task_assigned", savedId, {
+    if (saved.assignee_id && saved.assignee_id !== previousAssignee && mayPublish(project)) {
+      await publishEvent("project.task_assigned", saved.id, {
         project_id: project.id, project_name: project.name,
-        title, assignee_id: assigneeId, due_date: dueDate,
+        title: saved.title, assignee_id: saved.assignee_id, due_date: saved.due_date,
       });
     }
   } catch (e) {
@@ -1678,16 +1692,19 @@ async function saveNote() {
   if (!body) { document.getElementById("f-body").focus(); return; }
   const btn = busy("Saving…");
   const now = nowIso();
-  const note = { id: uuid(), project_id: project.id, body, created_by: ME?.id ?? "unknown", created_at: now };
+  const host = modalEl;
+  const draft = { id: pinnedId(host), project_id: project.id, body, created_by: ME?.id ?? "unknown", created_at: now };
   try {
-    await db(
-      "INSERT INTO app_projects__notes (id, project_id, body, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
-      [note.id, note.project_id, note.body, note.created_by, note.created_at]
-    );
-    notes = mergeSorted(notes, [note], compareNoteRows);
+    const insert = {
+      sql: "INSERT INTO app_projects__notes (id, project_id, body, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+      params: [draft.id, draft.project_id, draft.body, draft.created_by, draft.created_at],
+    };
+    const { row, note } = await insertPinned("app_projects__notes", insert, draft, { body });
+    notes = mergeSorted(notes, [row], compareNoteRows);
     updateSummary(project.id, { notes: 1 });
-    closeModal();
+    if (modalEl === host) closeModal();
     render();
+    if (note) hubAlert(note);
   } catch (e) {
     unbusy(btn, "Log it");
     writeFailed("save the note", e);
