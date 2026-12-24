@@ -177,22 +177,28 @@ import {
 } from "/hub-sdk.js";
 import {
   STATUSES, STATUS_LABELS, VISIBILITY_LABELS,
-  toCents, fmtDollars, centsInput,
-  summaryFromRows, summaryFromAggregates, applyDelta, committedOf,
-  budgetStatusFrom, progressFrom, crossedCap, navigationGate,
+  fmtDollars, centsInput,
+  summaryFromRows, summaryFromAggregates, applyDelta,
+  budgetStatusFrom, navigationGate,
   sortChecklist, isOverdue,
   completionIndex, completionOf,
   mayPublish, assignableMembers,
   writeOrThrow, rewriteFileIds, parseFileIds, tilePhotoId, publishBestEffort,
   outcomeUnknown, storedDiffers, SAVED_AS_FIRST, failureLine, uploadFailureLine,
   toggleDecision, announcedMilestoneIds,
-  chunk, D1_MAX_BINDS, CHILD_ORDERS, cursorFrom, keysetClause,
+  cursorFrom,
   mergeById, mergeSorted, compareBudgetRows, compareNoteRows, compareProjectRows,
   shouldRepaint, loadProjectTail,
   configureMembers, membersFromContext, canSeeProject, canEditProject, canDeleteProject, canAddChild, canEditChild, canEditItem,
   canCompleteItem, canUncompleteItem, visibilityChoicesFor, isUndeletableWhilePrivate,
   searchableFields, configureTenant,
 } from "./logic.js";
+import {
+  projectFieldsFrom, completedAtFor, newProjectRow, insertProjectStatement, updateProjectStatement, completedPayload,
+  budgetFieldsFrom, insertBudgetItemStatement, updateBudgetItemStatement, budgetCrossing,
+  assigneeFrom, mayAssign, insertChecklistItemStatement, updateChecklistItemStatement, insertCompletionStatement,
+  fullyLoadedFrom, childPageRead, completionReads, fmtDate, cardMeta, tabLabel, checklistMeta,
+} from "./page-logic.js";
 
 // ── Hub runtime globals (empty in demo mode) ─────────────────────────────────
 const CONTEXT = window.__CONTEXT_URL ?? "";
@@ -370,16 +376,6 @@ function memberName(id) { return memberMap.get(id)?.name ?? "Someone"; }
 function currentProject() { return projects.find(p => p.id === currentProjectId) ?? null; }
 function jsArg(value) { return esc(JSON.stringify(String(value))); }
 
-/** A yyyy-mm-dd built from parts — `new Date("2026-08-30")` is UTC midnight and
- *  renders as the 29th west of Greenwich. */
-function fmtDate(value) {
-  if (!value) return "";
-  const [y, m, d] = String(value).split("-").map(Number);
-  if (!y || !m || !d) return String(value);
-  return new Date(y, m - 1, d).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-}
-
-
 /**
  * Children of a project, grouped once per version of each child array.
  *
@@ -461,6 +457,8 @@ const events = createEventsHelper(EVENTS, APP_ID);
  */
 const dbWrite = (sql, params, refusal) =>
   writeOrThrow(db, { sql, params, refusal, live: !!DB });
+/** The same, for one of page-logic.js's statements. */
+const runWrite = ({ sql, params }, refusal) => dbWrite(sql, params, refusal);
 
 /** A failed write, said in this app's words. Only wording written for the
  *  reader is shown beside it: a refusal this app threw (`forUser`). A photo
@@ -564,25 +562,6 @@ function demoData() {
   ];
   childrenLoaded.add("demo-p1");
   summaries.set("demo-p1", summaryFromRows(budget, checklist, completionIndex(completions), notes));
-}
-
-/**
- * The projects whose children a child-preload really carried.
- *
- * Each child read is capped, and the caps are shared across every open project.
- * Past the cap the rows simply stop — ordered by project_id, so it is the tail
- * of that ordering that goes missing. Marking every open project "loaded"
- * regardless (which is what this used to do) meant `ensureChildren` never
- * repaired them and the tabs rendered "No line items yet" over data that was
- * really there. A result sitting exactly at its cap is treated as truncated,
- * and the last project_id in it is dropped too: it is the one that was cut
- * mid-project.
- */
-function fullyLoadedFrom(rows, limit) {
-  if (rows.length < limit) return null;              // null = "all of them"
-  const ids = rows.map(r => r.project_id);
-  const lastCut = ids[ids.length - 1];
-  return new Set(ids.filter(id => id !== lastCut));
 }
 
 async function loadProjects() {
@@ -701,31 +680,11 @@ function noteMore(projectId, key, rows) {
  * item, so fetching them by the item ids just loaded keeps done-ness exactly
  * right for everything on screen — where two independent pages would drift and
  * quietly render a closed item as open.
- *
- * Chunked at `D1_MAX_BINDS - 1`: D1 refuses a statement carrying more than 100
- * bound parameters, and one bind here is the project id. A full page of 200
- * items in one `IN (…)` was 201 binds, so any project with ~100 checklist items
- * failed to open at all.
  */
 async function completionsForItems(projectId, itemIds) {
   if (!itemIds.length) return [];
-  const groups = chunk(itemIds, D1_MAX_BINDS - 1);
-  const results = await db.batch(groups.map(ids => ({
-    sql: `SELECT * FROM app_projects__checklist_completions WHERE project_id = ? AND item_id IN (${ids.map(() => "?").join(", ")})`,
-    params: [projectId, ...ids],
-  })));
+  const results = await db.batch(completionReads(projectId, itemIds));
   return results.flatMap(r => r.rows ?? []);
-}
-
-/** One page of `key` for a project, resuming after `cursor` (null = from the top). */
-function childPageRead(projectId, key, cursor) {
-  const spec = CHILD_ORDERS[key];
-  const resume = keysetClause(key, cursor);
-  return {
-    sql: `SELECT * FROM app_projects__${spec.table} WHERE project_id = ?${resume.sql}`
-       + ` ORDER BY ${spec.order} LIMIT ${CHILD_PAGE}`,
-    params: [projectId, ...resume.params],
-  };
 }
 
 /** Records where this page ended, and whether another may follow. */
@@ -742,7 +701,7 @@ async function ensureChildren(projectId) {
   const at = cursorsFor(projectId);
   at.budget = at.checklist = at.notes = null;
   const [b, c, n] = await db.batch(
-    ["budget", "checklist", "notes"].map(key => childPageRead(projectId, key, null)),
+    ["budget", "checklist", "notes"].map(key => childPageRead(projectId, key, null, CHILD_PAGE)),
   );
   const bRows = b.rows ?? [], cRows = c.rows ?? [], nRows = n.rows ?? [];
   const xRows = await completionsForItems(projectId, cRows.map(r => r.id));
@@ -780,7 +739,7 @@ async function loadMoreChildren(projectId, key) {
   childLoading.add(marker);
   render();                                    // paint the button as busy
   try {
-    const read = childPageRead(projectId, key, cursorsFor(projectId)[key]);
+    const read = childPageRead(projectId, key, cursorsFor(projectId)[key], CHILD_PAGE);
     const { rows = [] } = await db(read.sql, read.params);
     // Merged by id, never concatenated: a row added locally since the last page
     // sorts after the cursor, so this fetch returns it again — and a blind
@@ -931,18 +890,9 @@ function statusBadge(status) {
 }
 
 function projectCard(project) {
-  // Totals come from the summary, never from the rows on hand: a card is drawn
-  // for every project in the list, including ones whose children were never
-  // fetched, and counting those rows showed a real budget as "$0 of $12,000".
-  // No summary means no money line at all until one is known.
   const summary = summaryOf(project.id);
   const money = budgetStatusFrom(project, summary?.committedCents ?? null);
-  const progress = progressFrom(summary);
-  const meta = [];
-  if (project.target_date) meta.push(`Aiming for ${fmtDate(project.target_date)}`);
-  if (progress) meta.push(`${progress.done}/${progress.total} done`);
-  if (money) meta.push(`${fmtDollars(money.committedCents)} of ${fmtDollars(money.capCents)}`);
-  else if (summary?.lineItems) meta.push(`${fmtDollars(summary.committedCents)} budgeted`);
+  const meta = cardMeta(project, summary);
 
   return `
     <article class="card card-link" data-testid="project-card" data-project-id="${esc(project.id)}"
@@ -1053,26 +1003,11 @@ function renderProject(project) {
     <div class="tabs" style="margin-top:16px">
       ${["budget", "checklist", "notes", "photos"].map(tab => `
         <button class="tab${currentTab === tab ? " active" : ""}" type="button"
-                onclick="setTab(${jsArg(tab)})" data-testid="tab-${esc(tab)}">${esc(tabLabel(tab, project))}</button>
+                onclick="setTab(${jsArg(tab)})" data-testid="tab-${esc(tab)}">${esc(tabLabel(tab, project, summary))}</button>
       `).join("")}
     </div>
     <div id="tab-content">${renderTab(project)}</div>
   `;
-}
-
-/** Counts are the summary's or they are omitted — a tab reading "Budget (200)"
- *  on a project with 900 line items is a number the app has no business
- *  stating. Photo ids live on the project row itself, so that count is always
- *  complete. */
-function tabLabel(tab, project) {
-  const summary = summaryOf(project.id);
-  if (tab === "budget") return summary ? `Budget (${summary.lineItems})` : "Budget";
-  if (tab === "checklist") {
-    const progress = progressFrom(summary);
-    return progress ? `Checklist (${progress.done}/${progress.total})` : "Checklist";
-  }
-  if (tab === "notes") return summary ? `Decisions (${summary.notes})` : "Decisions";
-  return `Photos (${parseFileIds(project.file_ids).length})`;
 }
 
 function renderTab(project) {
@@ -1135,10 +1070,7 @@ function renderChecklistTab(project) {
     const mayToggle = !pending && (done
       ? canUncompleteItem(completion, project, ME)
       : canCompleteItem(project, ME));
-    const meta = [];
-    if (item.due_date) meta.push(`${done ? "Was due" : "Due"} ${fmtDate(item.due_date)}`);
-    if (item.assignee_id) meta.push(memberName(item.assignee_id));
-    if (done) meta.push(`Done by ${memberName(completion.done_by)}`);
+    const meta = checklistMeta(item, completion, memberName);
     return `
       <div class="list-item${done ? " is-done" : ""}" data-testid="checklist-row" data-item-id="${esc(item.id)}">
         <button class="checkbox${done ? " is-checked" : ""}" type="button"${mayToggle ? "" : " disabled"}
@@ -1285,22 +1217,13 @@ function projectForm(project) {
 }
 
 function readProjectForm() {
-  const name = document.getElementById("f-name").value.trim();
-  if (!name) { document.getElementById("f-name").focus(); return null; }
-  const budgetRaw = document.getElementById("f-budget").value.trim();
-  let capCents = null;
-  if (budgetRaw !== "") {
-    capCents = toCents(budgetRaw);
-    if (!Number.isInteger(capCents) || capCents < 0) { document.getElementById("f-budget").focus(); return null; }
-  }
-  return {
-    name,
-    description: document.getElementById("f-description").value.trim(),
-    status: document.getElementById("f-status").value,
-    target_date: document.getElementById("f-target").value || null,
-    budget_cap_cents: capCents,
-    visibility: document.getElementById("f-visibility").value,
-  };
+  const value = (id) => document.getElementById(id).value;
+  const { fields, focus } = projectFieldsFrom({
+    name: value("f-name"), description: value("f-description"), status: value("f-status"),
+    target: value("f-target"), budget: value("f-budget"), visibility: value("f-visibility"),
+  });
+  if (focus) { document.getElementById(focus).focus(); return null; }
+  return fields;
 }
 
 async function saveProject(isEdit) {
@@ -1313,61 +1236,22 @@ async function saveProject(isEdit) {
     if (isEdit) {
       const project = currentProject();
       const wasDone = !!project.completed_at;
-      const nowDone = fields.status === "done";
-      const completedAt = nowDone ? (project.completed_at ?? now) : null;
-      // `visibility` is named in the SET list ONLY by its owner. The column's
-      // write ACL is `writable_by: ["owner"]`, and the hub counts a column as
-      // written when it merely APPEARS in SET — the value being unchanged makes
-      // no difference — then appends `AND created_by = <caller>` to the WHERE.
-      // Sending it unconditionally therefore narrowed every non-owner's edit to
-      // zero rows: the co-editing this table's `write_visibility_scoped` policy
-      // exists to allow (another adult fixing a target date) came back as
-      // `changed: 0` and surfaced as "This project could not be saved." A
-      // project created by the automation is owned by nobody at all, so for
-      // those it locked out the entire household, permanently.
+      const completedAt = completedAtFor(project, fields.status, now);
       const owns = isOwner(project);
-      const columns = ["name = ?", "description = ?", "status = ?", "target_date = ?",
-                       "budget_cap_cents = ?", "completed_at = ?", "updated_at = ?"];
-      const values = [fields.name, fields.description, fields.status, fields.target_date,
-                      fields.budget_cap_cents, completedAt, now];
-      if (owns) { columns.splice(3, 0, "visibility = ?"); values.splice(3, 0, fields.visibility); }
-      await dbWrite(
-        `UPDATE app_projects__projects SET ${columns.join(", ")} WHERE id = ?`,
-        [...values, project.id],
-        "This project could not be saved.",
-      );
+      await runWrite(updateProjectStatement(project.id, fields, { owns, completedAt, now }), "This project could not be saved.");
       // A non-owner never sent `visibility`, so the row still holds the old one.
       if (!owns) fields.visibility = project.visibility;
       Object.assign(project, fields, { completed_at: completedAt, updated_at: now });
       closeModal();
       render();
-      if (!wasDone && nowDone && mayPublish(project)) {
-        // The exact total, or the field is left off entirely. Summing the page
-        // of line items in memory published a number that was simply wrong on
-        // any project past a page — and this event is the one a household's
-        // spending automations read.
-        const committedCents = summaryOf(project.id)?.committedCents ?? null;
-        await publishEvent("project.completed", project.id, {
-          project_id: project.id, name: project.name,
-          ...(committedCents === null ? {} : { committed_cents: committedCents }),
-        });
+      if (!wasDone && completedAt && mayPublish(project)) {
+        await publishEvent("project.completed", project.id, completedPayload(project, summaryOf(project.id)));
         logProjectActivity(project, `Finished the project "${project.name}"`);
       }
     } else {
-      const project = {
-        id: uuid(), ...fields, file_ids: "[]", photo_thumbs: "{}",
-        created_by: ME?.id ?? "unknown", created_at: now, updated_at: now,
-        completed_at: fields.status === "done" ? now : null, source_event_id: null,
-      };
-      await db(
-        `INSERT INTO app_projects__projects
-           (id, name, description, status, visibility, target_date, budget_cap_cents, file_ids,
-            photo_thumbs, created_by, created_at, updated_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [project.id, project.name, project.description, project.status, project.visibility,
-         project.target_date, project.budget_cap_cents, project.file_ids, project.photo_thumbs,
-         project.created_by, project.created_at, project.updated_at, project.completed_at]
-      );
+      const project = newProjectRow(fields, { id: uuid(), createdBy: ME?.id ?? "unknown", now });
+      const insert = insertProjectStatement(project);
+      await db(insert.sql, insert.params);
       projects = mergeSorted(projects, [project], compareProjectRows);
       childrenLoaded.add(project.id);
       // A project created here has no children, and that is an EXACT total —
@@ -1456,40 +1340,26 @@ function budgetItemForm(item) {
 async function saveBudgetItem(itemId) {
   const project = currentProject();
   if (!project) return;
-  const label = document.getElementById("f-label").value.trim();
-  if (!label) { document.getElementById("f-label").focus(); return; }
-  const estimated = toCents(document.getElementById("f-estimate").value || "0");
-  if (!Number.isInteger(estimated) || estimated < 0) { document.getElementById("f-estimate").focus(); return; }
-  const actualRaw = document.getElementById("f-actual").value.trim();
-  let actual = null;
-  if (actualRaw !== "") {
-    actual = toCents(actualRaw);
-    if (!Number.isInteger(actual) || actual < 0) { document.getElementById("f-actual").focus(); return; }
-  }
-  const vendor = document.getElementById("f-vendor").value.trim();
-  const purchased = document.getElementById("f-purchased").checked ? 1 : 0;
+  const value = (id) => document.getElementById(id).value;
+  const { fields, focus } = budgetFieldsFrom({
+    label: value("f-label"), vendor: value("f-vendor"), estimate: value("f-estimate"), actual: value("f-actual"),
+    purchased: document.getElementById("f-purchased").checked,
+  });
+  if (focus) { document.getElementById(focus).focus(); return; }
 
   const existing = itemId ? budget.find(b => b.id === itemId) : null;
   const btn = busy(itemId ? "Saving…" : "Adding…");
   const now = nowIso();
 
-  // Both snapshots span the WHOLE line-item list — "before" as it stands now,
-  // "after" with this item's new values folded in. Measuring "before" against
-  // the items MINUS this one (the obvious way, since that is the set "after"
-  // is built from) hides the item that blew the budget from the already-over
-  // test: under a $10,000 cap with $6,000 and $5,000 lines, editing the $5,000
-  // line's label saw $6,000 "not over" then $11,000 "over", and re-announced
-  // the same overrun on every save.
   // Measured on the project's EXACT committed total, not on the page of line
-  // items in memory. The old comparison walked the loaded rows, so on a project
-  // past the 200-row page it compared two understated numbers: an overrun could
-  // pass unannounced, and `committed_cents` went out on the event understated
-  // to whatever automation was listening.
+  // items in memory: on a project past the 200-row page those understate it, an
+  // overrun could pass unannounced, and `committed_cents` would go out on the
+  // event understated to whatever automation was listening.
   // The snapshot is taken before the write; the crossing is worked out only
   // once the write is known to have landed, from what was stored.
   const beforeCents = summaryOf(project.id)?.committedCents ?? null;
   const wasWorth = existing ? { estimated_cents: existing.estimated_cents, actual_cents: existing.actual_cents } : null;
-  let worth = { estimated_cents: estimated, actual_cents: actual };
+  let worth = { estimated_cents: fields.estimated_cents, actual_cents: fields.actual_cents };
   let note = "";
   // A new line item's id is minted once per open form and sent on every try:
   // a try whose answer was lost may have stored it, and a second press must
@@ -1499,29 +1369,19 @@ async function saveBudgetItem(itemId) {
 
   try {
     if (existing) {
-      await dbWrite(
-        `UPDATE app_projects__budget_items SET label = ?, vendor_name = ?, estimated_cents = ?,
-         actual_cents = ?, purchased = ?, updated_at = ? WHERE id = ?`,
-        [label, vendor, estimated, actual, purchased, now, itemId],
-        "Only whoever added this line item, the project's owner or an adult can change it.",
-      );
-      Object.assign(existing, { label, vendor_name: vendor, estimated_cents: estimated, actual_cents: actual, purchased, updated_at: now });
-      updateSummary(project.id, { before: wasWorth, after: { estimated_cents: estimated, actual_cents: actual } });
+      await runWrite(updateBudgetItemStatement(itemId, fields, now),
+        "Only whoever added this line item, the project's owner or an adult can change it.");
+      Object.assign(existing, { ...fields, updated_at: now });
+      updateSummary(project.id, { before: wasWorth, after: worth });
     } else {
       const sortOrder = budgetOf(project.id).length;
       let item = {
-        id: host?.dataset.rowId ?? uuid(), project_id: project.id, label, vendor_name: vendor,
-        estimated_cents: estimated, actual_cents: actual, purchased, sort_order: sortOrder,
+        id: host?.dataset.rowId ?? uuid(), project_id: project.id, ...fields, sort_order: sortOrder,
         created_by: ME?.id ?? "unknown", created_at: now, updated_at: now,
       };
       try {
-        await db(
-          `INSERT INTO app_projects__budget_items
-             (id, project_id, label, vendor_name, estimated_cents, actual_cents, purchased, sort_order, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [item.id, item.project_id, item.label, item.vendor_name, item.estimated_cents,
-           item.actual_cents, item.purchased, item.sort_order, item.created_by, item.created_at, item.updated_at]
-        );
+        const insert = insertBudgetItemStatement(item);
+        await db(insert.sql, insert.params);
       } catch (e) {
         // Unknown outcome: read back by the pinned id. Found means an earlier
         // try landed and its success path never ran, so it runs now, once, on
@@ -1540,7 +1400,7 @@ async function saveBudgetItem(itemId) {
         }
         if (!stored) throw e;
         console.error(e);
-        if (storedDiffers(stored, { label, vendor_name: vendor, estimated_cents: estimated, actual_cents: actual, purchased })) {
+        if (storedDiffers(stored, fields)) {
           note = SAVED_AS_FIRST;
         }
         item = { ...item, ...stored };
@@ -1549,10 +1409,7 @@ async function saveBudgetItem(itemId) {
       budget = mergeSorted(budget, [item], compareBudgetRows);
       updateSummary(project.id, { after: item });
     }
-    const afterCents = beforeCents === null
-      ? null
-      : beforeCents - (wasWorth ? committedOf(wasWorth) : 0) + committedOf(worth);
-    const crossed = crossedCap(project.budget_cap_cents, beforeCents, afterCents);
+    const { afterCents, crossed } = budgetCrossing(project, beforeCents, wasWorth, worth);
     if (modalEl === host) closeModal();
     render();
     if (note) hubAlert(note);
@@ -1646,18 +1503,10 @@ async function saveChecklistItem(itemId) {
   if (!title) { document.getElementById("f-title").focus(); return; }
   const dueDate = document.getElementById("f-due").value || null;
   const assigneeField = document.getElementById("f-assignee");
-  // A disabled picker means the roster never arrived: keep what the row already
-  // says rather than writing the empty select over it.
   const existingRow = itemId ? checklist.find(c => c.id === itemId) : null;
-  const assigneeId = assigneeField.disabled
-    ? (existingRow?.assignee_id ?? null)
-    : (assigneeField.value || null);
+  const assigneeId = assigneeFrom(assigneeField, existingRow);
   const isMilestone = document.getElementById("f-milestone").checked ? 1 : 0;
-  // The picker only offers members who can open the project, but a picker is
-  // not a boundary — and an assignment to someone who cannot see the project
-  // is the payload that used to leak its title onto their task list.
-  const assigneeChanged = assigneeId !== (existingRow?.assignee_id ?? null);
-  if (assigneeChanged && assigneeId && !assignableMembers(project, members).some(m => m.id === assigneeId)) {
+  if (!mayAssign(assigneeId, existingRow, project, members)) {
     hubAlert("That person cannot see this project.", {
       description: "Share the project more widely first, or choose someone else.",
     });
@@ -1672,12 +1521,8 @@ async function saveChecklistItem(itemId) {
 
   try {
     if (existing) {
-      await dbWrite(
-        `UPDATE app_projects__checklist_items SET title = ?, due_date = ?, assignee_id = ?,
-         is_milestone = ?, updated_at = ? WHERE id = ?`,
-        [title, dueDate, assigneeId, isMilestone, now, itemId],
-        "Only whoever added this item, the project's owner or an adult can change it.",
-      );
+      await runWrite(updateChecklistItemStatement(itemId, { title, due_date: dueDate, assignee_id: assigneeId, is_milestone: isMilestone }, now),
+        "Only whoever added this item, the project's owner or an adult can change it.");
       Object.assign(existing, { title, due_date: dueDate, assignee_id: assigneeId, is_milestone: isMilestone, updated_at: now });
       // `is_milestone` and `due_date` are sort keys, so this edit can move the
       // row. Replace the array to retire the memoised ordering built from it —
@@ -1690,13 +1535,8 @@ async function saveChecklistItem(itemId) {
         is_milestone: isMilestone, sort_order: checklistOf(project.id).length,
         created_by: ME?.id ?? "unknown", created_at: now, updated_at: now,
       };
-      await db(
-        `INSERT INTO app_projects__checklist_items
-           (id, project_id, title, due_date, assignee_id, is_milestone, sort_order, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [item.id, item.project_id, item.title, item.due_date, item.assignee_id,
-         item.is_milestone, item.sort_order, item.created_by, item.created_at, item.updated_at]
-      );
+      const insert = insertChecklistItemStatement(item);
+      await db(insert.sql, insert.params);
       checklist = mergeById(checklist, [item]);
       updateSummary(project.id, { checklist: 1 });
       savedId = item.id;
@@ -1775,12 +1615,7 @@ async function toggleChecklistWrite(project, item) {
     done_by: ME?.id ?? "unknown", done_at: now,
   };
   try {
-    await dbWrite(
-      `INSERT INTO app_projects__checklist_completions (id, project_id, item_id, done_by, done_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      [completion.id, completion.project_id, completion.item_id, completion.done_by, completion.done_at],
-      "This item could not be ticked off.",
-    );
+    await runWrite(insertCompletionStatement(completion), "This item could not be ticked off.");
     completions = [...completions, completion];
     updateSummary(project.id, { done: 1 });
     // Announced once per item. Un-ticking a milestone that was flagged too

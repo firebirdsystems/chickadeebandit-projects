@@ -12,6 +12,14 @@ describe("outcomeUnknown", () => {
   it("is unknown for a UNIQUE_CONSTRAINT answer, which a retry of a landed create gets", () => {
     expect(outcomeUnknown(err({ status: 400, code: "UNIQUE_CONSTRAINT" }))).toBe(true);
     expect(outcomeUnknown(err({}, "UNIQUE constraint failed: t.id"))).toBe(true);
+    // Told by the code or by the message, whatever status it comes with.
+    expect(outcomeUnknown(err({ status: 409, code: "UNIQUE_CONSTRAINT" }))).toBe(true);
+    expect(outcomeUnknown(err({ status: 409 }, "UNIQUE constraint failed: t.id"))).toBe(true);
+  });
+  it("is unknown when there is nothing to go on", () => {
+    expect(outcomeUnknown(undefined)).toBe(true);
+    expect(outcomeUnknown({})).toBe(true);
+    expect(outcomeUnknown({ status: 409 })).toBe(false);
   });
   it("is a known refusal for any other 4xx and for 507", () => {
     for (const status of [403, 404, 409, 413, 415, 429, 507]) expect(outcomeUnknown(err({ status }))).toBe(false);
@@ -28,6 +36,12 @@ describe("storedDiffers", () => {
   });
   it("sees an edit made since the first try", () => {
     expect(storedDiffers({ label: "Tiles", estimated_cents: 1000, actual_cents: null, purchased: 0 }, fields)).toBe(true);
+  });
+});
+
+describe("storedDiffers with no row", () => {
+  it("differs from anything typed", () => {
+    expect(storedDiffers(undefined, { label: "Tiles" })).toBe(true);
   });
 });
 

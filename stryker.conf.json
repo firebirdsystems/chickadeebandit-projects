@@ -1,0 +1,57 @@
+{
+  "_comment": [
+    "Mutation testing for src/logic.js and src/page-logic.js. Run it with `npm run mutation`.",
+    "",
+    "Why: these hold what a project has cost against its budget, who may change what, and which row",
+    "a save writes. Line coverage shows those lines ran; a surviving mutant shows no test depended",
+    "on them.",
+    "",
+    "Stryker is NOT a dependency: `npm run mutation` installs it with --no-save, so",
+    "package.json and the lockfile stay untouched. It runs in Stryker's sandbox",
+    "(a copy under .stryker-tmp/), so it is safe beside uncommitted work.",
+    "",
+    "`break` is a RATCHET set just under the measured score. Raise it when the score",
+    "rises; never lower it. Not part of preflight.sh: run it by hand after changing",
+    "either file or its tests.",
+    "Measured 97.57% on 2026-12-23 (1244 detected incl. timeouts / 31 survived / 0 no-coverage of 1275); break set to 97."
+  ],
+  "packageManager": "npm",
+  "testRunner": "vitest",
+  "vitest": {
+    "configFile": "vitest.config.mjs"
+  },
+  "coverageAnalysis": "perTest",
+  "mutate": [
+    "src/logic.js",
+    "src/page-logic.js"
+  ],
+  "ignorePatterns": [
+    "dist",
+    "graft",
+    ".mutation"
+  ],
+  "reporters": [
+    "progress-append-only",
+    "html",
+    "json",
+    "clear-text"
+  ],
+  "clearTextReporter": {
+    "maxTestsToLog": 0,
+    "allowEmojis": false
+  },
+  "htmlReporter": {
+    "fileName": ".mutation/report.html"
+  },
+  "jsonReporter": {
+    "fileName": ".mutation/report.json"
+  },
+  "concurrency": 3,
+  "timeoutMS": 60000,
+  "logLevel": "info",
+  "thresholds": {
+    "high": 80,
+    "low": 60,
+    "break": 97
+  }
+}
